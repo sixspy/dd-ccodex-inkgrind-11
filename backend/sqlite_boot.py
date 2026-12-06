@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Generator, Iterable
 
 _CONN_LOCK = threading.Lock()
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 DEFAULT_DB = os.environ.get(
     "INKGRIND_DB",
@@ -74,6 +74,10 @@ DDL_STATEMENTS: tuple[str, ...] = (
         hue_l REAL,
         hue_a REAL,
         hue_b REAL,
+        pending_hue_l REAL,
+        pending_hue_a REAL,
+        pending_hue_b REAL,
+        hue_rev INTEGER NOT NULL DEFAULT 0,
         release_stamped INTEGER NOT NULL DEFAULT 0,
         grind_timer_started INTEGER NOT NULL DEFAULT 0,
         notes TEXT,
@@ -178,6 +182,19 @@ DDL_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS hue_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL,
+        hue_l REAL NOT NULL,
+        hue_a REAL NOT NULL,
+        hue_b REAL NOT NULL,
+        source TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        FOREIGN KEY (lot_id) REFERENCES ink_lots(id)
+    );
+    """,
+    """
     CREATE TABLE IF NOT EXISTS board_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         lot_id INTEGER NOT NULL,
@@ -210,11 +227,25 @@ def init_database(conn: sqlite3.Connection) -> None:
     with _CONN_LOCK:
         for stmt in DDL_STATEMENTS:
             conn.executescript(stmt)
+        _migrate_columns(conn)
         conn.execute(
             "INSERT OR REPLACE INTO schema_meta(key,value) VALUES(?,?)",
             ("version", str(_SCHEMA_VERSION)),
         )
         conn.commit()
+
+
+def _migrate_columns(conn: sqlite3.Connection) -> None:
+    """旧库补列（幂等）。"""
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(ink_lots)").fetchall()}
+    for col, decl in (
+        ("pending_hue_l", "REAL"),
+        ("pending_hue_a", "REAL"),
+        ("pending_hue_b", "REAL"),
+        ("hue_rev", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE ink_lots ADD COLUMN {col} {decl}")
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -286,9 +317,10 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
             INSERT OR IGNORE INTO ink_lots(
                 lot_code,hue_name,board_column,kettle_no,trial_batch,sale_color_code,
                 formula_locked,fineness_pass,fineness_hegman,viscosity_pass,swatch_compared,
-                batch_archived,hue_l,hue_a,hue_b,release_stamped,grind_timer_started,
+                batch_archived,hue_l,hue_a,hue_b,pending_hue_l,pending_hue_a,pending_hue_b,
+                release_stamped,grind_timer_started,
                 notes,created_at,updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 lot["lot_code"],
@@ -306,6 +338,9 @@ def load_seed_json(conn: sqlite3.Connection, fixtures_dir: Path | None = None) -
                 lot.get("hue_l"),
                 lot.get("hue_a"),
                 lot.get("hue_b"),
+                lot.get("pending_hue_l"),
+                lot.get("pending_hue_a"),
+                lot.get("pending_hue_b"),
                 1 if lot.get("release_stamped") else 0,
                 1 if lot.get("grind_timer_started") else 0,
                 lot.get("notes", ""),
@@ -386,6 +421,7 @@ class Database:
 
     def __init__(self, path: str | None = None) -> None:
         self.path = path or DEFAULT_DB
+        self.write_lock = threading.RLock()
         self._conn = connect(self.path)
         ensure_bootstrap(self._conn)
 
@@ -395,12 +431,19 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection, None, None]:
-        try:
-            yield self._conn
-            self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
+        """单连接应用的写事务闸。
+
+        sqlite3 连接非线程安全；FastAPI 同步路由在线程池里并发执行，必须用
+        应用级写锁把“读-改-写”整段串起来，否则两路会同时读到旧 rev 再各自
+        提交。锁内不做提交回滚之外的动作，异常统一回滚。
+        """
+        with self.write_lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def close(self) -> None:
         self._conn.close()

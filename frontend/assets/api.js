@@ -70,10 +70,10 @@
     releaseStamp(id) {
       return request("/api/lots/" + id + "/release-stamp", { method: "POST" });
     },
-    patchHue(id, hue) {
+    patchHue(id, hue, expectedRev) {
       return request("/api/lots/" + id + "/hue", {
         method: "PATCH",
-        body: JSON.stringify(hue),
+        body: JSON.stringify(Object.assign({}, hue, { expected_rev: expectedRev })),
       });
     },
     kettles() {
@@ -88,10 +88,10 @@
     compareSwatch(payload) {
       return request("/api/lab/swatch", { method: "POST", body: JSON.stringify(payload) });
     },
-    lockFormula(lotId) {
+    lockFormula(lotId, effectiveImmediately = true) {
       return request("/api/lab/lock-formula", {
         method: "POST",
-        body: JSON.stringify({ lot_id: lotId }),
+        body: JSON.stringify({ lot_id: lotId, effective_immediately: effectiveImmediately }),
       });
     },
     palette() {

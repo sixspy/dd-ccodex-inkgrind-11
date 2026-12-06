@@ -5,6 +5,11 @@ function formatHue(h) {
   return "L" + h.l.toFixed(1) + " a" + h.a.toFixed(1) + " b" + h.b.toFixed(1);
 }
 
+function formatPendingHue(p) {
+  if (!p || p.l == null) return "";
+  return "L" + p.l.toFixed(1) + " a" + p.a.toFixed(1) + " b" + p.b.toFixed(1);
+}
+
 function columnAccent(name) {
   const map = {
     研磨中: "warn",
@@ -58,6 +63,10 @@ const LotDrawer = {
         <div class="stat-chip"><strong>{{ lot.board_column }}</strong>当前栏</div>
         <div class="stat-chip"><strong>{{ lot.kettle_no || '—' }}</strong>釜号</div>
         <div class="stat-chip"><strong>{{ formatHue(lot.hue) }}</strong>色相</div>
+      </div>
+      <div class="tag-row" v-if="lot.pending_hue && lot.pending_hue.l != null">
+        <span class="tag trial">待锁栏 {{ formatPendingHue(lot.pending_hue) }}</span>
+        <span class="lot-meta">锁定生效前不改正式色相</span>
       </div>
       <div class="drawer-section">
         <h3>质检戳</h3>
@@ -125,7 +134,7 @@ const LotDrawer = {
         eye_substitute_flag: false,
       });
     }
-    return { hegman, visc, instrumentOnline, emitVisc, formatHue };
+    return { hegman, visc, instrumentOnline, emitVisc, formatHue, formatPendingHue };
   },
 };
 

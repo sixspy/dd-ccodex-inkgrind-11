@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from backend.auth_session import require_user
+from backend.auth_session import require_hue_lock_authority, require_user
 from backend.cut_stubs.fineness_block_release import FinenessGateError, assert_fineness_before_release
 from backend.cut_stubs.release_dual_stamp import DualStampError, assert_dual_stamp_on_release
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError
@@ -69,6 +69,13 @@ def lot_card(conn, lot_id: int) -> dict[str, Any]:
         "swatch_compared": bool(lot["swatch_compared"]),
         "batch_archived": bool(lot["batch_archived"]),
         "hue": {"l": lot["hue_l"], "a": lot["hue_a"], "b": lot["hue_b"]},
+        "hue_rev": lot.get("hue_rev") or 0,
+        # 影子待锁栏：仅在锁定未生效时有值，只能给实验室页看，不进芯片/排产
+        "pending_hue": {
+            "l": lot.get("pending_hue_l"),
+            "a": lot.get("pending_hue_a"),
+            "b": lot.get("pending_hue_b"),
+        },
         "release_stamped": bool(lot["release_stamped"]),
         "grind_timer_started": bool(lot["grind_timer_started"]),
         "notes": lot["notes"],
@@ -278,33 +285,54 @@ class HueBody(BaseModel):
     hue_l: float
     hue_a: float
     hue_b: float
+    expected_rev: int | None = None
 
 
 @router.patch("/api/lots/{lot_id}/hue")
 def patch_hue(
     lot_id: int,
     body: HueBody,
-    user: dict[str, Any] = Depends(require_user),
+    user: dict[str, Any] = Depends(require_hue_lock_authority),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
     from backend.cut_stubs.batch_archive_hue_lock import ArchivedHueError, assert_hue_editable_when_open
-    from backend.cut_stubs.prelock_hue_edit import PrelockHueError, assert_hue_locked_when_formula_pending
+    from backend.cut_stubs.prelock_hue_edit import PrelockHueConflict, PrelockHueError, stage_pending_hue
 
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    try:
-        assert_hue_editable_when_open(lot)
-        assert_hue_locked_when_formula_pending(lot, editing=True)
-    except (ArchivedHueError, PrelockHueError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
-        """,
-        (body.hue_l, body.hue_a, body.hue_b, _now(), lot_id),
-    )
-    db.conn.commit()
+    with db.transaction() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        try:
+            assert_hue_editable_when_open(lot)
+            stage_pending_hue(
+                lot,
+                (body.hue_l, body.hue_a, body.hue_b),
+                body.expected_rev,
+            )
+        except PrelockHueConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ArchivedHueError, PrelockHueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # 正式色相栏（hue_l/hue_a/hue_b）在这里一律不动：
+        # 锁未生效的手改只落影子待锁栏，生效瞬间再由 lock-effective 原子升正。
+        conn.execute(
+            """
+            UPDATE ink_lots
+               SET pending_hue_l=?,pending_hue_a=?,pending_hue_b=?,
+                   hue_rev=hue_rev+1,updated_at=?
+             WHERE id=? AND hue_rev=?
+            """,
+            (
+                body.hue_l,
+                body.hue_a,
+                body.hue_b,
+                _now(),
+                lot_id,
+                int(body.expected_rev),
+            ),
+        )
+        if conn.execute("SELECT changes()").fetchone()[0] != 1:
+            raise HTTPException(status_code=409, detail="色相版本已过期，请刷新后重试")
     return lot_card(db.conn, lot_id)
 
 

@@ -75,6 +75,18 @@ def require_user(
     return resolve_user(db, authorization)
 
 
+LOCK_ROLES = frozenset({"operator", "lab", "admin"})
+
+
+def require_hue_lock_authority(
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    """改色相栏须有锁定权：viewer 等只读角色一律拒绝。"""
+    if user.get("role") not in LOCK_ROLES:
+        raise HTTPException(status_code=403, detail="当前会话没有锁定权，禁止改色相栏")
+    return user
+
+
 @router.post("/login")
 def login(body: LoginBody, db: Database = Depends(get_database)) -> dict[str, Any]:
     user = fetch_one(

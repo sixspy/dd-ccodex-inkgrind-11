@@ -8,7 +8,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.auth_session import require_user
+from backend.auth_session import require_hue_lock_authority, require_user
+from backend.cut_stubs.prelock_hue_edit import lock_effective
 from backend.cut_stubs.slurry_barrel_source import BarrelSourceError, assert_barrel_base_ink_matches
 from backend.cut_stubs.swatch_before_lock import SwatchLockGateError, assert_swatch_before_formula_lock, swatch_delta_e
 from backend.cut_stubs.wrong_tint_reversal import TintCorrectionError, assert_correction_mode_chosen
@@ -34,72 +35,83 @@ class SwatchBody(BaseModel):
 @router.post("/api/lab/swatch")
 def compare_swatch(
     body: SwatchBody,
-    user: dict[str, Any] = Depends(require_user),
+    user: dict[str, Any] = Depends(require_hue_lock_authority),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    delta = swatch_delta_e(
-        (body.measured_l, body.measured_a, body.measured_b),
-        (body.target_l, body.target_a, body.target_b),
-    )
-    approved = delta <= 1.2
-    now = _now()
-    existing = fetch_one(db.conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
-    if existing:
-        db.conn.execute(
+    with db.transaction() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        delta = swatch_delta_e(
+            (body.measured_l, body.measured_a, body.measured_b),
+            (body.target_l, body.target_a, body.target_b),
+        )
+        approved = delta <= 1.2
+        now = _now()
+        existing = fetch_one(conn, "SELECT id FROM swatch_board WHERE lot_id=?", (body.lot_id,))
+        if existing:
+            conn.execute(
+                """
+                UPDATE swatch_board SET target_l=?,target_a=?,target_b=?,measured_l=?,measured_a=?,
+                measured_b=?,delta_e=?,compared_at=?,approved=? WHERE lot_id=?
+                """,
+                (
+                    body.target_l,
+                    body.target_a,
+                    body.target_b,
+                    body.measured_l,
+                    body.measured_a,
+                    body.measured_b,
+                    delta,
+                    now,
+                    1 if approved else 0,
+                    body.lot_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO swatch_board(
+                    lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
+                    delta_e,compared_at,approved
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    body.lot_id,
+                    body.target_l,
+                    body.target_a,
+                    body.target_b,
+                    body.measured_l,
+                    body.measured_a,
+                    body.measured_b,
+                    delta,
+                    now,
+                    1 if approved else 0,
+                ),
+            )
+        conn.execute(
             """
-            UPDATE swatch_board SET target_l=?,target_a=?,target_b=?,measured_l=?,measured_a=?,
-            measured_b=?,delta_e=?,compared_at=?,approved=? WHERE lot_id=?
+            UPDATE ink_lots SET swatch_compared=?, updated_at=? WHERE id=?
             """,
-            (
-                body.target_l,
-                body.target_a,
-                body.target_b,
-                body.measured_l,
-                body.measured_a,
-                body.measured_b,
-                delta,
-                now,
-                1 if approved else 0,
-                body.lot_id,
-            ),
+            (1 if approved else 0, now, body.lot_id),
         )
-    else:
-        db.conn.execute(
-            """
-            INSERT INTO swatch_board(
-                lot_id,target_l,target_a,target_b,measured_l,measured_a,measured_b,
-                delta_e,compared_at,approved
-            ) VALUES(?,?,?,?,?,?,?,?,?,?)
-            """,
-            (
-                body.lot_id,
-                body.target_l,
-                body.target_a,
-                body.target_b,
-                body.measured_l,
-                body.measured_a,
-                body.measured_b,
-                delta,
-                now,
-                1 if approved else 0,
-            ),
-        )
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET swatch_compared=?, hue_l=?, hue_a=?, hue_b=?, updated_at=? WHERE id=?
-        """,
-        (1 if approved else 0, body.measured_l, body.measured_a, body.measured_b, now, body.lot_id),
-    )
-    # 比对通过可自动推进到待色样比对列若仍在研磨中
-    if approved and lot["board_column"] == "研磨中":
-        db.conn.execute(
-            "UPDATE ink_lots SET board_column=? WHERE id=?",
-            ("待色样比对", body.lot_id),
-        )
-    db.conn.commit()
+        # 色样实测值只是候选色相：锁定生效前一律进影子待锁栏，
+        # 正式色相栏只能由 lock-effective 原子升正，绝不在这里改写。
+        if lot["lock_effective_at"] is None:
+            conn.execute(
+                """
+                UPDATE ink_lots
+                   SET pending_hue_l=?,pending_hue_a=?,pending_hue_b=?,hue_rev=hue_rev+1
+                 WHERE id=?
+                """,
+                (body.measured_l, body.measured_a, body.measured_b, body.lot_id),
+            )
+        # 比对通过可自动推进到待色样比对列若仍在研磨中
+        if approved and lot["board_column"] == "研磨中":
+            conn.execute(
+                "UPDATE ink_lots SET board_column=? WHERE id=?",
+                ("待色样比对", body.lot_id),
+            )
     sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
     return {"swatch": sw, "approved": approved, "delta_e": delta}
 
@@ -109,29 +121,105 @@ class LockFormulaBody(BaseModel):
     effective_immediately: bool = True
 
 
+def _write_hue_history(conn, lot: dict[str, Any], source: str, actor: str, now: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO hue_history(lot_id,hue_l,hue_a,hue_b,source,actor,recorded_at)
+        VALUES(?,?,?,?,?,?,?)
+        """,
+        (lot["id"], lot["hue_l"], lot["hue_a"], lot["hue_b"], source, actor, now),
+    )
+
+
 @router.post("/api/lab/lock-formula")
 def lock_formula(
     body: LockFormulaBody,
-    user: dict[str, Any] = Depends(require_user),
+    user: dict[str, Any] = Depends(require_hue_lock_authority),
     db: Database = Depends(get_database),
 ) -> dict[str, Any]:
-    lot = fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
-    sw = fetch_one(db.conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
-    if not lot:
-        raise HTTPException(status_code=404, detail="批次不存在")
-    try:
-        assert_swatch_before_formula_lock(lot, sw)
-    except SwatchLockGateError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    now = _now()
-    effective = now if body.effective_immediately else None
-    db.conn.execute(
-        """
-        UPDATE ink_lots SET formula_locked=1, lock_effective_at=?, board_column=?, updated_at=? WHERE id=?
-        """,
-        (effective, "已锁定配方", now, body.lot_id),
-    )
-    db.conn.commit()
+    with db.transaction() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+        sw = fetch_one(conn, "SELECT * FROM swatch_board WHERE lot_id=?", (body.lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        try:
+            assert_swatch_before_formula_lock(lot, sw)
+        except SwatchLockGateError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        now = _now()
+        # 锁定位与正式色相栏同一事务写：立即生效时影子待锁栏原子升正，
+        # 延后生效时只落锁定位，正式色相栏维持原值。
+        updated = lock_effective(lot, now) if body.effective_immediately else dict(lot)
+        conn.execute(
+            """
+            UPDATE ink_lots
+               SET formula_locked=1, lock_effective_at=?, board_column=?,
+                   hue_l=?,hue_a=?,hue_b=?,pending_hue_l=?,pending_hue_a=?,pending_hue_b=?,
+                   hue_rev=?,updated_at=?
+             WHERE id=?
+            """,
+            (
+                updated.get("lock_effective_at"),
+                "已锁定配方",
+                updated["hue_l"],
+                updated["hue_a"],
+                updated["hue_b"],
+                updated.get("pending_hue_l"),
+                updated.get("pending_hue_a"),
+                updated.get("pending_hue_b"),
+                int(updated.get("hue_rev") or 0),
+                now,
+                body.lot_id,
+            ),
+        )
+        if updated.get("lock_effective_at") and lot.get("pending_hue_l") is not None:
+            _write_hue_history(conn, updated, "formula_lock", user["username"], now)
+    return fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+
+
+class LockEffectiveBody(BaseModel):
+    lot_id: int
+
+
+@router.post("/api/lab/lock-effective")
+def make_lock_effective(
+    body: LockEffectiveBody,
+    user: dict[str, Any] = Depends(require_hue_lock_authority),
+    db: Database = Depends(get_database),
+) -> dict[str, Any]:
+    """延后锁定的生效时刻：影子待锁栏原子升正替换正式色相栏。"""
+    with db.transaction() as conn:
+        lot = fetch_one(conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
+        if not lot:
+            raise HTTPException(status_code=404, detail="批次不存在")
+        if not lot["formula_locked"]:
+            raise HTTPException(status_code=422, detail="配方尚未锁定，不能生效")
+        if lot["lock_effective_at"]:
+            raise HTTPException(status_code=409, detail="锁定已生效")
+        now = _now()
+        updated = lock_effective(lot, now)
+        conn.execute(
+            """
+            UPDATE ink_lots
+               SET lock_effective_at=?, hue_l=?,hue_a=?,hue_b=?,
+                   pending_hue_l=?,pending_hue_a=?,pending_hue_b=?,hue_rev=?,updated_at=?
+             WHERE id=?
+            """,
+            (
+                now,
+                updated["hue_l"],
+                updated["hue_a"],
+                updated["hue_b"],
+                updated.get("pending_hue_l"),
+                updated.get("pending_hue_a"),
+                updated.get("pending_hue_b"),
+                int(updated.get("hue_rev") or 0),
+                now,
+                body.lot_id,
+            ),
+        )
+        if lot.get("pending_hue_l") is not None:
+            _write_hue_history(conn, updated, "formula_lock", user["username"], now)
     return fetch_one(db.conn, "SELECT * FROM ink_lots WHERE id=?", (body.lot_id,))
 
 

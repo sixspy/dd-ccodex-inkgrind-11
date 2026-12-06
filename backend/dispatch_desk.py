@@ -36,11 +36,15 @@ def dispatch_queue(
     )
     items = []
     for row in rows:
+        # 排产读正式色相栏，不读影子待锁栏（待锁栏的偏黄不得影响排产）
+        formal_hue = {"l": row["hue_l"], "a": row["hue_a"], "b": row["hue_b"]}
         items.append(
             {
                 "lot_id": row["id"],
                 "lot_code": row["lot_code"],
                 "hue_name": row["hue_name"],
+                "hue": [row["hue_l"], row["hue_a"], row["hue_b"]],
+                "formal_hue": formal_hue,
                 "label": dispatch_label(row),
                 "priority": row["priority"],
                 "schedulable": bool(row["schedulable"]),

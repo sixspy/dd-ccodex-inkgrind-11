@@ -12,8 +12,7 @@
 | 试磨批次被调度标成可售色号 | `trial_batch_retail_tag.py` |
 | 出料缺细度加粘度双戳 | `release_dual_stamp.py` |
 | 错调色须整批冲销或影子隔离择一 | `wrong_tint_reversal.py` |
-| 锁定未生效前色相栏禁手改 | `prelock_hue_edit.py` |
-| 色浆桶号绑错基墨致错源 | `slurry_barrel_source.py` |
+| 锁定未生效前色相栏禁手改 | `prelock_hue_edit.py` || 色浆桶号绑错基墨致错源 | `slurry_barrel_source.py` |
 | 双路抢研磨釜占用 | `dual_grind_kettle_claim.py` |
 | 投料湿重与溶剂减重须同笔对齐 | `feed_solvent_same_pen.py` |
 | 清洗未完成禁开下一色相 | `wash_before_next_hue.py` |

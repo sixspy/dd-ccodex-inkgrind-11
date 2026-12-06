@@ -18,11 +18,22 @@
             </div>
             <button class="btn primary" @click="compare">提交比对</button>
             <p v-if="compareResult" class="lot-meta">ΔE {{ compareResult.delta_e?.toFixed(2) }} · {{ compareResult.approved ? '通过' : '未通过' }}</p>
+            <p class="lot-meta">锁定生效前，实测色相只进影子待锁栏，正式色相栏不动。</p>
           </div>
           <div class="panel-card">
             <h3>配方锁定</h3>
             <div class="field"><label>批次 ID</label><input v-model.number="lockId" type="number" /></div>
             <button class="btn primary" @click="lock">锁定配方</button>
+            <label class="lot-meta"><input type="checkbox" v-model="deferLock" /> 延后生效</label>
+          </div>
+          <div class="panel-card">
+            <h3>待锁栏 / 正式色相</h3>
+            <div class="field"><label>批次 ID</label><input v-model.number="peekId" type="number" /></div>
+            <button class="btn" @click="peek">读取</button>
+            <p v-if="peekLot" class="lot-meta">正式色相 {{ fmt(peekLot.hue) }}</p>
+            <p v-if="peekLot && peekLot.pending_hue && peekLot.pending_hue.l != null" class="lot-meta">
+              待锁栏 {{ fmt(peekLot.pending_hue) }}（未生效，不可入芯片/排产）
+            </p>
           </div>
           <div class="panel-card">
             <h3>参照色相库</h3>
@@ -63,9 +74,25 @@
         measured: { l: 39, a: 30, b: -26 },
       });
       const lockId = ref(2);
+      const deferLock = ref(false);
+      const peekId = ref(2);
+      const peekLot = ref(null);
       const palette = ref([]);
       const message = ref("");
       const compareResult = ref(null);
+
+      function fmt(h) {
+        if (!h || h.l == null) return "未录";
+        return "L" + h.l.toFixed(1) + " a" + h.a.toFixed(1) + " b" + h.b.toFixed(1);
+      }
+
+      async function peek() {
+        try {
+          peekLot.value = await InkApi.lot(peekId.value);
+        } catch (e) {
+          message.value = e.message;
+        }
+      }
 
       async function loadPalette() {
         const data = await InkApi.palette();
@@ -92,15 +119,18 @@
 
       async function lock() {
         try {
-          await InkApi.lockFormula(lockId.value);
-          message.value = "批次 " + lockId.value + " 配方已锁定";
+          await InkApi.lockFormula(lockId.value, !deferLock.value);
+          message.value = deferLock.value
+            ? "批次 " + lockId.value + " 配方已锁定，尚未生效"
+            : "批次 " + lockId.value + " 配方已锁定并生效";
+          await peek();
         } catch (e) {
           message.value = e.message;
         }
       }
 
       onMounted(loadPalette);
-      return { sw, lockId, palette, compare, lock, message, compareResult };
+      return { sw, lockId, deferLock, peekId, peekLot, peek, fmt, palette, compare, lock, message, compareResult };
     },
   });
 })(window);
